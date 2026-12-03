@@ -207,12 +207,16 @@ impl Encoder {
                         break;
                     }
                 }
-                if current > 0 && desired <= current {
-                    desired = (current + 1).min(MAX_PARITY_SHARDS);
-                }
             }
-            if desired > current {
-                self.profile.store(desired as u8, Ordering::Relaxed);
+            let next = if desired > current {
+                desired
+            } else if desired < current {
+                current.saturating_sub(1)
+            } else {
+                current
+            };
+            if next != current {
+                self.profile.store(next as u8, Ordering::Relaxed);
             }
             self.sample_started = now;
             self.sample_new = 0;
@@ -493,5 +497,27 @@ mod tests {
         packet[12..16].copy_from_slice(&128u32.to_le_bytes());
         encoder.send(&packet, |_| Ok(())).unwrap();
         assert_eq!(profile.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn steps_down_fec_profile_when_link_recovers() {
+        let conv = 11;
+        let acknowledged = Arc::new(AtomicBool::new(true));
+        let profile = Arc::new(AtomicU8::new(4));
+        let mut encoder = Encoder::new(conv, acknowledged, profile.clone());
+        for sn in 0u32..64 {
+            let mut packet = vec![0; kcp::KCP_OVERHEAD as usize];
+            packet[..4].copy_from_slice(&conv.to_le_bytes());
+            packet[4] = PUSH;
+            packet[12..16].copy_from_slice(&sn.to_le_bytes());
+            encoder.send(&packet, |_| Ok(())).unwrap();
+        }
+        encoder.sample_started = Instant::now() - LOSS_SAMPLE;
+        let mut packet = vec![0; kcp::KCP_OVERHEAD as usize];
+        packet[..4].copy_from_slice(&conv.to_le_bytes());
+        packet[4] = PUSH;
+        packet[12..16].copy_from_slice(&64u32.to_le_bytes());
+        encoder.send(&packet, |_| Ok(())).unwrap();
+        assert_eq!(profile.load(Ordering::Relaxed), 3);
     }
 }

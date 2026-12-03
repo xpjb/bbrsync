@@ -13,10 +13,12 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex};
 use transport::{Connection, Transport};
 use std::time::UNIX_EPOCH;
 
 const VERSION: u32 = 2;
+const MAX_ACTIVE_SESSIONS: usize = 32;
 const MIN_CHUNK: usize = 4096;
 const AVG_CHUNK: usize = 16384;
 const MAX_CHUNK: usize = 65536;
@@ -743,11 +745,14 @@ fn assemble(
     refs: &[FileRef],
     have: &Cache,
     partials: &HashMap<String, Partial>,
+    donors: &HashMap<Hash, (PathBuf, u64, u64)>,
+    stale_partials: &[PathBuf],
     stream: &mut impl Read,
     progress: &mut Progress<'_>,
 ) -> Result<(u64, u64, Vec<(String, Entry)>)> {
     let mut staged = Vec::new();
     let (mut received, mut written) = (0, 0);
+    let mut donor_readers: Vec<(PathBuf, BufReader<File>)> = Vec::new();
     for (index, f) in refs.iter().enumerate() {
         let partial = partials.get(&f.path).context("missing partial transfer state")?;
         let local_at = chunk_index(have.get(&f.path));
@@ -758,7 +763,11 @@ fn assemble(
         let total = f
             .chunks
             .iter()
-            .filter(|chunk| !local_at.contains_key(&chunk.hash) && !partial_at.contains_key(&chunk.hash))
+            .filter(|chunk| {
+                !local_at.contains_key(&chunk.hash)
+                    && !partial_at.contains_key(&chunk.hash)
+                    && !donors.contains_key(&chunk.hash)
+            })
             .map(|chunk| chunk.len)
             .sum();
         progress.begin_file(index + 1, refs.len(), &f.path, total);
@@ -790,6 +799,9 @@ fn assemble(
             }
             _ => None,
         };
+        let mut content_hasher = blake3::Hasher::new();
+        let mut assembled_chunks = Vec::with_capacity(f.chunks.len());
+        let mut offset = 0u64;
         for chunk in &f.chunks {
             let (data, transferred) = if let Some((start, len)) = local_at.get(&chunk.hash) {
                 let reader = existing.as_mut().context("missing local reader")?;
@@ -799,6 +811,21 @@ fn assemble(
                 (data, false)
             } else if let Some((start, len)) = partial_at.get(&chunk.hash) {
                 let reader = saved.as_mut().context("missing partial reader")?;
+                reader.seek(SeekFrom::Start(*start))?;
+                let mut data = vec![0u8; *len as usize];
+                reader.read_exact(&mut data)?;
+                (data, false)
+            } else if let Some((path, start, len)) = donors.get(&chunk.hash) {
+                let pos = if let Some(pos) = donor_readers.iter().position(|(p, _)| p == path) {
+                    pos
+                } else {
+                    if donor_readers.len() >= 8 {
+                        donor_readers.remove(0);
+                    }
+                    donor_readers.push((path.clone(), BufReader::with_capacity(1 << 20, File::open(path)?)));
+                    donor_readers.len() - 1
+                };
+                let reader = &mut donor_readers[pos].1;
                 reader.seek(SeekFrom::Start(*start))?;
                 let mut data = vec![0u8; *len as usize];
                 reader.read_exact(&mut data)?;
@@ -824,6 +851,9 @@ fn assemble(
             if data.len() as u64 != chunk.len || hash_of(&data) != chunk.hash {
                 bail!("chunk mismatch in {}", f.path);
             }
+            content_hasher.update(&data);
+            assembled_chunks.push(ChunkRef { hash: chunk.hash, start: offset, len: chunk.len });
+            offset += chunk.len;
             tmp.write_all(&data)?;
             written += data.len() as u64;
             if transferred {
@@ -832,13 +862,14 @@ fn assemble(
         }
         tmp.sync_all()?;
         drop(tmp);
-        let (content, chunks) = describe(&partial.output)?;
+        let content = *content_hasher.finalize().as_bytes();
         if content != f.content {
             bail!("content mismatch in {}", f.path);
         }
         progress.finish_file();
-        staged.push((f.path.clone(), partial.output.clone(), partial.slots.clone(), content, chunks));
+        staged.push((f.path.clone(), partial.output.clone(), partial.slots.clone(), content, assembled_chunks));
     }
+    drop(donor_readers);
     match recv(stream)? {
         Msg::Done => {}
         _ => bail!("expected the end of the chunk stream"),
@@ -856,6 +887,13 @@ fn assemble(
         }
         let md = fs::metadata(dest)?;
         published.push((rel, Entry { size: md.len(), mtime: mtime_ns(&md), content, chunks }));
+    }
+    for path in stale_partials {
+        match fs::remove_file(path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
     }
     match fs::remove_dir(root.join(PARTIAL_DIR)) {
         Ok(()) => {}
@@ -946,20 +984,16 @@ fn receive_tree(
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&partial_dir, fs::Permissions::from_mode(0o700))?;
         }
+        let wanted_all: HashMap<Hash, u64> = plan
+            .refs
+            .iter()
+            .flat_map(|file| file.chunks.iter().map(|chunk| (chunk.hash, chunk.len)))
+            .collect();
         let expected: BTreeSet<_> = plan
             .refs
             .iter()
             .flat_map(|file| partial_paths(&local.root, &file.path, &file.content))
             .collect();
-        for entry in fs::read_dir(&partial_dir)? {
-            let entry = entry?;
-            if !expected.contains(&entry.path()) {
-                let metadata = fs::symlink_metadata(entry.path())?;
-                if metadata.is_file() || is_link(&metadata) {
-                    fs::remove_file(entry.path())?;
-                }
-            }
-        }
         let mut partials = HashMap::new();
         for file in &plan.refs {
             let slots = partial_paths(&local.root, &file.path, &file.content);
@@ -993,6 +1027,54 @@ fn receive_tree(
             };
             partials.insert(file.path.clone(), Partial { slots, input, output });
         }
+        let outputs: BTreeSet<_> = partials.values().map(|p| p.output.clone()).collect();
+        let mut donors: HashMap<Hash, (PathBuf, u64, u64)> = HashMap::new();
+        for (rel, entry) in &local.entries {
+            let path = safe_join(&local.root, rel)?;
+            for chunk in &entry.chunks {
+                if wanted_all.get(&chunk.hash) == Some(&chunk.len) {
+                    donors.entry(chunk.hash).or_insert_with(|| (path.clone(), chunk.start, chunk.len));
+                }
+            }
+        }
+        for partial in partials.values() {
+            if let Some((path, chunks)) = &partial.input {
+                if !outputs.contains(path) {
+                    for chunk in chunks {
+                        if wanted_all.get(&chunk.hash) == Some(&chunk.len) {
+                            donors.entry(chunk.hash).or_insert_with(|| (path.clone(), chunk.start, chunk.len));
+                        }
+                    }
+                }
+            }
+        }
+        let mut stale_partials = Vec::new();
+        for entry in fs::read_dir(&partial_dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if expected.contains(&path) {
+                continue;
+            }
+            let metadata = fs::symlink_metadata(&path)?;
+            if metadata.is_file() && !is_link(&metadata) {
+                let mut kept = false;
+                if let Ok((_, chunks)) = describe(&path) {
+                    for chunk in chunks {
+                        if wanted_all.get(&chunk.hash) == Some(&chunk.len) && !donors.contains_key(&chunk.hash) {
+                            donors.insert(chunk.hash, (path.clone(), chunk.start, chunk.len));
+                            kept = true;
+                        }
+                    }
+                }
+                if kept {
+                    stale_partials.push(path);
+                } else {
+                    fs::remove_file(&path)?;
+                }
+            } else if is_link(&metadata) {
+                fs::remove_file(&path)?;
+            }
+        }
         let needs = plan
             .refs
             .iter()
@@ -1003,13 +1085,17 @@ fn receive_tree(
                 }
                 FileNeed {
                     path: file.path.clone(),
-                    send: file.chunks.iter().map(|chunk| !held.contains_key(&chunk.hash)).collect(),
+                    send: file
+                        .chunks
+                        .iter()
+                        .map(|chunk| !held.contains_key(&chunk.hash) && !donors.contains_key(&chunk.hash))
+                        .collect(),
                 }
             })
             .collect();
         send(w, &Msg::Needs(needs))?;
         let (received, assembled, published) =
-            assemble(&local.root, &plan.refs, &local.entries, &partials, r, progress)?;
+            assemble(&local.root, &plan.refs, &local.entries, &partials, &donors, &stale_partials, r, progress)?;
         stats = Stats { files: published.len() as u64, received, assembled, deleted: 0 };
         local.entries.extend(published);
         // Only planned deletions, after every file has verified and published.
@@ -1135,7 +1221,15 @@ fn sync(
     Ok(())
 }
 
-fn session(connection: Connection, base: Option<&Path>, token: &str, cache_dir: &Path) -> Result<()> {
+type WriteLocks = Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>;
+
+fn session(
+    connection: Connection,
+    base: Option<&Path>,
+    token: &str,
+    cache_dir: &Path,
+    write_locks: Option<&WriteLocks>,
+) -> Result<()> {
     let Connection { reader, writer } = connection;
     let mut w = BufWriter::with_capacity(64 << 10, writer);
     let mut r = BufReader::with_capacity(64 << 10, reader);
@@ -1159,6 +1253,21 @@ fn session(connection: Connection, base: Option<&Path>, token: &str, cache_dir: 
         }
     };
     send(&mut w, &Msg::Ready { version: VERSION })?;
+    let root_lock = if !pull {
+        write_locks.map(|locks| {
+            locks
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .entry(root.clone())
+                .or_insert_with(|| Arc::new(Mutex::new(())))
+                .clone()
+        })
+    } else {
+        None
+    };
+    let _write_guard = root_lock.as_ref().map(|lock| {
+        lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    });
     let mut sink = std::io::sink();
     let mut progress = Progress::new(false, &mut sink);
     transfer(&mut w, &mut r, &root, cache_dir, pull, &opts, &mut progress)?;
@@ -1171,7 +1280,7 @@ fn serve(transports: &[&dyn Transport], base: Option<&Path>, listen: &str, token
     let base = match base {
         Some(b) => {
             fs::create_dir_all(b)?;
-            Some(b.canonicalize()?)
+            Some(Arc::new(b.canonicalize()?))
         }
         None => None,
     };
@@ -1181,7 +1290,7 @@ fn serve(transports: &[&dyn Transport], base: Option<&Path>, listen: &str, token
     }
     let incoming = transports.iter().map(|transport| transport.incoming(listen))
         .collect::<Result<Vec<_>>>()?;
-    let (accepted, connections) = std::sync::mpsc::sync_channel(8);
+    let (accepted, connections) = std::sync::mpsc::sync_channel(MAX_ACTIVE_SESSIONS);
     for (index, incoming) in incoming.into_iter().enumerate() {
         let accepted = accepted.clone();
         std::thread::Builder::new().name(format!("bbrsync-accept-{index}")).spawn(move || {
@@ -1193,11 +1302,51 @@ fn serve(transports: &[&dyn Transport], base: Option<&Path>, listen: &str, token
         }).context("starting transport listener")?;
     }
     drop(accepted);
+    let token = Arc::new(token.to_owned());
+    let cache_dir = Arc::new(cache_dir.to_path_buf());
+    let write_locks = Arc::new(WriteLocks::default());
+    let active = Arc::new((Mutex::new(0usize), Condvar::new()));
     for connection in connections {
         match connection {
             Ok(connection) => {
-                if let Err(e) = session(connection, base.as_deref(), token, cache_dir) {
-                    eprintln!("session ended: {e:#}");
+                let (lock, ready) = &*active;
+                let mut count = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                while *count >= MAX_ACTIVE_SESSIONS {
+                    count = ready.wait(count).unwrap_or_else(|poisoned| poisoned.into_inner());
+                }
+                *count += 1;
+                drop(count);
+                let base = base.clone();
+                let token = token.clone();
+                let cache_dir = cache_dir.clone();
+                let write_locks = write_locks.clone();
+                let session_active = active.clone();
+                if let Err(e) = std::thread::Builder::new().name("bbrsync-session".to_owned()).spawn(move || {
+                    struct ActiveGuard(Arc<(Mutex<usize>, Condvar)>);
+                    impl Drop for ActiveGuard {
+                        fn drop(&mut self) {
+                            let (lock, ready) = &*self.0;
+                            let mut count = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                            *count = count.saturating_sub(1);
+                            ready.notify_one();
+                        }
+                    }
+                    let _guard = ActiveGuard(session_active);
+                    if let Err(e) = session(
+                        connection,
+                        base.as_deref().map(PathBuf::as_path),
+                        &token,
+                        &cache_dir,
+                        Some(&write_locks),
+                    ) {
+                        eprintln!("session ended: {e:#}");
+                    }
+                }) {
+                    let (lock, ready) = &*active;
+                    let mut count = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                    *count = count.saturating_sub(1);
+                    ready.notify_one();
+                    eprintln!("spawning session failed: {e:#}");
                 }
             }
             Err(e) => eprintln!("accept failed: {e:#}"),

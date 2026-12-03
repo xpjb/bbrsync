@@ -13,13 +13,16 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-const WINDOW: u16 = 1024;
-const FEC_WINDOW: u16 = 512;
-const FEC_MIN_RTO: u32 = 1000;
+const WINDOW: u16 = 512;
+const FEC_WINDOW: u16 = 384;
+const NORMAL_MIN_RTO: u32 = 30;
+const FEC_MIN_RTO: u32 = 100;
 const UPDATE: Duration = Duration::from_millis(10);
 const POLL: Duration = Duration::from_millis(1);
+const LISTENER_POLL: Duration = Duration::from_millis(200);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
-const IDLE: Duration = Duration::from_secs(10 * 60);
+const STALL_TIMEOUT: Duration = Duration::from_secs(20);
+const IDLE: Duration = Duration::from_secs(120);
 const DRAIN: Duration = Duration::from_secs(10);
 const CLOSE_SETTLE: Duration = Duration::from_millis(20);
 const CLOSE_LINGER: Duration = Duration::from_secs(3);
@@ -30,7 +33,7 @@ const DATAGRAM_CAPACITY: usize = 2048;
 const PACKETS_PER_PASS: usize = 4096;
 const SOCKET_BUFFER: usize = 4 << 20;
 const MAX_PENDING: usize = WINDOW as usize * 2;
-const MAX_SESSIONS: usize = 8;
+const MAX_SESSIONS: usize = 32;
 const CLOSED_TTL: Duration = Duration::from_secs(60);
 
 type SessionKey = (SocketAddr, u32);
@@ -134,6 +137,9 @@ impl Write for KcpWriter {
 impl Drop for KcpWriter {
     fn drop(&mut self) {
         self.commands.take();
+        if self.failure().is_some() {
+            return;
+        }
         let (lock, drained) = &*self.drained;
         let state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let _ = drained.wait_timeout_while(state, DRAIN, |drained| !*drained);
@@ -215,6 +221,7 @@ fn spawn_connection(
     let mut kcp = Kcp::new_stream(conv, output);
     kcp.set_mtu(fec::KCP_MTU)?;
     kcp.set_nodelay(true, UPDATE.as_millis() as i32, 2, true);
+    kcp.set_rx_minrto(NORMAL_MIN_RTO);
     kcp.set_wndsize(WINDOW, WINDOW);
 
     let (command_tx, command_rx) = mpsc::sync_channel(COMMAND_CAPACITY);
@@ -334,9 +341,10 @@ fn spawn_connection(
             if selected_fec_profile != applied_fec_profile {
                 if selected_fec_profile >= 4 {
                     kcp.set_rx_minrto(FEC_MIN_RTO);
-                    kcp.set_fast_resend(0);
+                    kcp.set_fast_resend(3);
                     kcp.set_wndsize(FEC_WINDOW, FEC_WINDOW);
                 } else {
+                    kcp.set_rx_minrto(NORMAL_MIN_RTO);
                     kcp.set_fast_resend(2);
                     kcp.set_wndsize(WINDOW, WINDOW);
                 }
@@ -378,7 +386,9 @@ fn spawn_connection(
                 ready.notify_all();
             }
 
-            if kcp.is_dead_link() {
+            if kcp.is_dead_link()
+                || (received_packet && kcp.wait_snd() > 0 && last_packet.elapsed() >= STALL_TIMEOUT)
+            {
                 failure = Some("KCP peer stopped acknowledging data".to_owned());
                 break;
             }
@@ -492,7 +502,7 @@ impl Transport for KcpTransport {
         let socket = UdpSocket::bind(address)
             .with_context(|| format!("binding KCP {address}"))?;
         configure_socket(&socket).context("configuring KCP listener socket")?;
-        socket.set_read_timeout(Some(POLL))?;
+        socket.set_read_timeout(Some(LISTENER_POLL))?;
         let socket = Arc::new(socket);
         let (accepted_tx, accepted_rx) = mpsc::sync_channel(MAX_SESSIONS);
         let (closed_tx, closed_rx) = mpsc::channel();

@@ -63,7 +63,7 @@ impl Tree {
                 reader: Box::new(stream.try_clone()?),
                 writer: Box::new(stream),
             };
-            session(connection, Some(&base), "", &cache)
+            session(connection, Some(&base), "", &cache, None)
         });
         let result = client(&host);
         let server = daemon.join().expect("test daemon panicked");
@@ -606,7 +606,7 @@ fn kcp_named_flag_transfers_in_both_directions() {
         let cache = tree.cache.clone();
         let daemon = std::thread::spawn(move || {
             let connection = incoming.next().context("KCP listener ended")??;
-            session(connection, Some(&base), "", &cache)
+            session(connection, Some(&base), "", &cache, None)
         });
         let local = tree.local.to_str().unwrap().to_owned();
         let path = tree.remote.to_str().unwrap();
@@ -1027,4 +1027,100 @@ fn ignore_rules_preserve_anchoring_directory_only_and_last_match() {
     ] {
         assert_eq!(pats.ignored(path, is_dir), ignored, "{path}");
     }
+}
+
+#[test]
+fn renamed_or_moved_files_and_stale_partials_reuse_chunks_across_folders() {
+    let tree = Tree::new();
+    let mut state = 0x1234_5678_9abc_def0u64;
+    let mut base_data: Vec<u8> = (0..MAX_CHUNK * 6).map(|_| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state as u8
+    }).collect();
+    put(&tree.local, "old-dir/game.exe", &base_data);
+    put(&tree.remote, "new-dir/game.exe", &base_data);
+    let (content, chunks) = describe(&tree.remote.join("new-dir/game.exe")).unwrap();
+    let mut input = wire(vec![
+        Msg::Diffs(Plan {
+            refs: vec![FileRef { path: "new-dir/game.exe".into(), content, chunks }],
+            deletes: vec![],
+            total: 1,
+        }),
+        Msg::Done,
+    ]);
+    let mut output = Vec::new();
+    let mut sink = std::io::sink();
+    let mut progress = Progress::new(false, &mut sink);
+    let stats = transfer(&mut output, &mut input, &tree.local, &tree.cache, false, &options(), &mut progress).unwrap();
+    assert_eq!(stats.received, 0);
+    assert_eq!(fs::read(tree.local.join("new-dir/game.exe")).unwrap(), base_data);
+
+    // Also verify a stale partial from an older build donates matching chunks to a newer build.
+    let tree2 = Tree::new();
+    let partial_dir = tree2.local.join(PARTIAL_DIR);
+    fs::create_dir_all(&partial_dir).unwrap();
+    fs::write(partial_dir.join("old-build.0"), &base_data).unwrap();
+    for b in &mut base_data[..16] {
+        *b ^= 0xff;
+    }
+    put(&tree2.remote, "game.exe", &base_data);
+    let (new_content, new_chunks) = describe(&tree2.remote.join("game.exe")).unwrap();
+    let mut msgs = vec![Msg::Diffs(Plan {
+        refs: vec![FileRef { path: "game.exe".into(), content: new_content, chunks: new_chunks.clone() }],
+        deletes: vec![],
+        total: 1,
+    })];
+    let first_len = new_chunks[0].len as usize;
+    msgs.push(Msg::Chunk { compressed: false, data: base_data[..first_len].to_vec() });
+    msgs.push(Msg::Done);
+    let mut input = wire(msgs);
+    let mut output = Vec::new();
+    let stats = transfer(&mut output, &mut input, &tree2.local, &tree2.cache, false, &options(), &mut progress).unwrap();
+    assert_eq!(stats.received, first_len as u64);
+    assert_eq!(fs::read(tree2.local.join("game.exe")).unwrap(), base_data);
+    assert!(!tree2.local.join(PARTIAL_DIR).exists());
+}
+
+#[test]
+fn stalled_client_does_not_block_concurrent_sync_in_serve() {
+    let tree = Tree::new();
+    put(&tree.remote, "hello.txt", b"concurrent world");
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = probe.local_addr().unwrap().to_string();
+    drop(probe);
+    let base = tree.remote.clone();
+    let cache = tree.cache.clone();
+    let listen = address.clone();
+    std::thread::spawn(move || {
+        let _ = serve(
+            &[&transport::tcp::TCP, &transport::kcp::KCP],
+            Some(&base),
+            &listen,
+            "",
+            &cache,
+        );
+    });
+    let mut stalled = None;
+    for _ in 0..50 {
+        if let Ok(stream) = std::net::TcpStream::connect(&address) {
+            stalled = Some(stream);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let _stalled = stalled.expect("daemon did not start");
+    sync(
+        &transport::kcp::KCP,
+        &tree.local,
+        ".",
+        &address,
+        "",
+        &tree.cache,
+        true,
+        &options(),
+        true,
+    ).unwrap();
+    assert_eq!(fs::read(tree.local.join("hello.txt")).unwrap(), b"concurrent world");
 }

@@ -1,14 +1,23 @@
 use super::{Connection, Incoming, Transport};
 use anyhow::{Context, Result};
+use socket2::SockRef;
 use std::io::{self, ErrorKind};
 use std::net::{TcpListener, TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const IO_TIMEOUT: Duration = Duration::from_secs(120);
 
 pub struct TcpTransport;
 
 pub static TCP: TcpTransport = TcpTransport;
+
+fn configure_stream(stream: &TcpStream) {
+    stream.set_nodelay(true).ok();
+    stream.set_read_timeout(Some(IO_TIMEOUT)).ok();
+    stream.set_write_timeout(Some(IO_TIMEOUT)).ok();
+    SockRef::from(stream).set_keepalive(true).ok();
+}
 
 impl Transport for TcpTransport {
     fn connect(&self, address: &str) -> Result<Connection> {
@@ -31,7 +40,7 @@ impl Transport for TcpTransport {
             }
             match TcpStream::connect_timeout(&remote, remaining) {
                 Ok(stream) => {
-                    stream.set_nodelay(true).ok();
+                    configure_stream(&stream);
                     return Ok(Connection {
                         reader: Box::new(stream.try_clone()?),
                         writer: Box::new(stream),
@@ -53,7 +62,7 @@ impl Transport for TcpTransport {
             .with_context(|| format!("binding TCP {address}"))?;
         Ok(Box::new(std::iter::from_fn(move || {
             Some(listener.accept().map_err(Into::into).and_then(|(stream, _)| {
-                stream.set_nodelay(true).ok();
+                configure_stream(&stream);
                 Ok(Connection {
                     reader: Box::new(stream.try_clone()?),
                     writer: Box::new(stream),
